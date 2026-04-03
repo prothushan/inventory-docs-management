@@ -1,6 +1,3 @@
-// server.js
-
-// Load environment variables from .env file
 require('dotenv').config();
 
 const express = require('express');
@@ -9,38 +6,58 @@ const cors = require('cors');
 const fs = require('fs');
 const mongoose = require('mongoose');
 const multer = require('multer');
-const { v4: uuidv4 } = require('uuid'); // To generate unique IDs for file names
+const { v4: uuidv4 } = require('uuid');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 
 const app = express();
-const PORT = process.env.PORT || 5000; // Use environment variable for PORT
+const PORT = process.env.PORT || 5000;
+const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
 
 // --- MongoDB Connection ---
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/vehicle_docs'; // Use environment variable
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/vehicle_docs';
 mongoose.connect(MONGODB_URI)
-    .then(() => console.log('MongoDB connected successfully!'))
+    .then(async () => {
+        console.log('MongoDB connected successfully!');
+        try {
+            const adminExists = await User.findOne({ username: 'admin' });
+            if (!adminExists) {
+                const hashedPassword = await bcrypt.hash('admin123', 10);
+                const defaultAdmin = new User({
+                    username: 'admin',
+                    password: hashedPassword,
+                    fullName: 'System Administrator',
+                    email: 'admin@system.com',
+                    role: 'admin'
+                });
+                await defaultAdmin.save();
+                console.log('Default admin created: admin / admin123');
+            }
+        } catch (error) {
+            console.error('Error creating default admin:', error);
+        }
+    })
     .catch(err => console.error('MongoDB connection error:', err));
 
-// --- Mongoose Schema and Model for Inventory Documents ---
-// This defines the structure of your main inventory documents in MongoDB
+// --- Schemas & Models ---
+
 const inventorySchema = new mongoose.Schema({
     documentId: { type: String, required: true, unique: true, default: uuidv4, index: true },
-    // documentNumber is now manually provided, required, and unique
-    documentNumber: { type: Number, required: true, unique: true, index: true },
-    vehicleNumber: { type: String, required: true, unique: true, set: (v) => v.toUpperCase(), index: true },
+    documentNumber: { type: Number, required: true, unique: true, index: true }, // Keep this unique
+    vehicleNumber: { type: String, required: true, set: (v) => v.toUpperCase(), index: true }, // REMOVED unique: true here
     make: { type: String, required: true, lowercase: true },
     model: { type: String, required: true, lowercase: true },
     manufacturingYear: { type: Number, required: true },
     assignedTo: { type: String, required: true, lowercase: true },
     authorizedBy: { type: String, required: true, lowercase: true },
+    handedOverBy: { type: String, required: true, lowercase: true },
+    takenOverBy: { type: String, required: true, lowercase: true },
     documentName: { type: String, required: true },
     documentPath: { type: String, required: true },
-    uploadDate: { type: Date, default: Date.now }, // Auto-generated timestamp for when the document was uploaded
-    inventoryDate: { type: Date, required: true } // Date when inventory was officially taken/recorded
+    uploadDate: { type: Date, default: Date.now },
+    inventoryDate: { type: Date, required: true }
 });
 
-const Inventory = mongoose.model('Inventory', inventorySchema); // 'Inventory' will be the collection name
-
-// --- Mongoose Schema and Model for Vehicle Details (for auto-fill) ---
 const vehicleDetailSchema = new mongoose.Schema({
     vehicleNumber: { type: String, required: true, unique: true, set: (v) => v.toUpperCase(), index: true },
     make: { type: String, required: true, lowercase: true },
@@ -48,335 +65,232 @@ const vehicleDetailSchema = new mongoose.Schema({
     manufacturingYear: { type: Number, required: true },
 });
 
-const VehicleDetail = mongoose.model('VehicleDetail', vehicleDetailSchema); // 'VehicleDetail' will be the collection name
+const userSchema = new mongoose.Schema({
+    username: { type: String, required: true, unique: true, lowercase: true },
+    password: { type: String, required: true },
+    role: { type: String, enum: ['admin', 'user'], default: 'user' },
+    fullName: { type: String, required: true },
+    email: { type: String, required: true, unique: true, lowercase: true },
+    isActive: { type: Boolean, default: true },
+    createdAt: { type: Date, default: Date.now },
+    lastLogin: { type: Date }
+});
+
+const Inventory = mongoose.model('Inventory', inventorySchema);
+const VehicleDetail = mongoose.model('VehicleDetail', vehicleDetailSchema);
+const User = mongoose.model('User', userSchema);
 
 // --- Middleware ---
 app.use(cors());
-app.use(express.json()); // To parse JSON bodies
+app.use(express.json());
 
-// --- Multer Configuration for File Uploads ---
+const authenticateToken = (req, res, next) => {
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
+    if (!token) return res.status(401).json({ message: 'Access token required' });
+
+    jwt.verify(token, JWT_SECRET, (err, user) => {
+        if (err) return res.status(403).json({ message: 'Invalid or expired token' });
+        req.user = user;
+        next();
+    });
+};
+
+const requireAdmin = (req, res, next) => {
+    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Admin access required' });
+    next();
+};
+
+// --- File Handling ---
 const UPLOADS_DIR = path.join(__dirname, 'uploads');
-
-// Create the uploads directory if it doesn't exist
-if (!fs.existsSync(UPLOADS_DIR)) {
-    fs.mkdirSync(UPLOADS_DIR);
-    console.log(`Created uploads directory: ${UPLOADS_DIR}`);
-}
+if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR);
 
 const storage = multer.diskStorage({
-    destination: function (req, file, cb) {
-        cb(null, UPLOADS_DIR); // The directory where files will be saved
-    },
-    filename: function (req, file, cb) {
-        // Create a unique filename using uuidv4
-        const uniqueFilename = uuidv4() + path.extname(file.originalname);
-        cb(null, uniqueFilename);
-    }
+    destination: (req, file, cb) => cb(null, UPLOADS_DIR),
+    filename: (req, file, cb) => cb(null, uuidv4() + path.extname(file.originalname))
 });
 
-// Configure Multer to accept files with the field name 'document'
 const upload = multer({
     storage: storage,
     fileFilter: (req, file, cb) => {
-        // Allow PDF, JPG, PNG files
-        if (file.mimetype === 'application/pdf' || file.mimetype === 'image/jpeg' || file.mimetype === 'image/png') {
-            cb(null, true);
-        } else {
-            cb(new Error('Only PDF, JPG, and PNG files are allowed!'), false);
-        }
+        const allowed = ['application/pdf', 'image/jpeg', 'image/png'];
+        if (allowed.includes(file.mimetype)) cb(null, true);
+        else cb(new Error('Only PDF, JPG, and PNG allowed!'), false);
     }
 });
 
-// Serve static uploaded files (e.g., PDFs, images)
+// Important: Serve static files so React can display them in the Document View tab
 app.use('/uploads', express.static(UPLOADS_DIR));
 
-// --- API Endpoints ---
+// --- Auth & User Management Routes ---
 
-// NEW: Endpoint to get the last (highest) document number
-app.get('/api/inventory/last-document-number', async (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
     try {
-        const lastDocument = await Inventory.findOne().sort({ documentNumber: -1 }).limit(1);
-        const lastNumber = lastDocument ? lastDocument.documentNumber : 0;
-        res.status(200).json({ lastDocumentNumber: lastNumber });
+        const { username, password } = req.body;
+        const user = await User.findOne({ username: username.toLowerCase() });
+        if (!user || !user.isActive || !(await bcrypt.compare(password, user.password))) {
+            return res.status(401).json({ message: 'Invalid credentials' });
+        }
+        user.lastLogin = new Date();
+        await user.save();
+        const token = jwt.sign(
+            { id: user._id, username: user.username, role: user.role, fullName: user.fullName },
+            JWT_SECRET,
+            { expiresIn: '24h' }
+        );
+        res.json({ token, user: { id: user._id, username: user.username, role: user.role, fullName: user.fullName } });
     } catch (error) {
-        console.error('Error fetching last document number:', error);
-        res.status(500).json({ message: 'Server error: Could not fetch last document number.', error: error.message });
+        res.status(500).json({ message: 'Login error' });
     }
 });
 
-// Endpoint to seed initial vehicle details into MongoDB
-app.post('/api/vehicle-details-seed', async (req, res) => {
-    const initialVehicleData = [
-        { vehicleNumber: "PJ-0800", make: "Toyota", model: "Camry", manufacturingYear: 2020 },
-        { vehicleNumber: "XYZ-1234", make: "Honda", model: "Civic", manufacturingYear: 2022 },
-        { vehicleNumber: "ABC-5678", make: "Ford", model: "F-150", manufacturingYear: 2018 },
-    ];
-
+app.post('/api/auth/register', authenticateToken, requireAdmin, async (req, res) => {
     try {
-        const result = await Promise.all(initialVehicleData.map(async (data) => {
-            return await VehicleDetail.findOneAndUpdate(
-                { vehicleNumber: data.vehicleNumber.toUpperCase() },
-                { $set: {
-                    make: data.make.toLowerCase(),
-                    model: data.model.toLowerCase(),
-                    manufacturingYear: data.manufacturingYear
-                }},
-                { upsert: true, new: true, setDefaultsOnInsert: true }
-            );
-        }));
-        res.status(200).json({ message: 'Vehicle details seeded/updated successfully!', details: result });
+        const { username, password, fullName, email, role } = req.body;
+        const existingUser = await User.findOne({ $or: [{ username: username.toLowerCase() }, { email: email.toLowerCase() }] });
+        if (existingUser) return res.status(409).json({ message: 'User already exists' });
+
+        const hashedPassword = await bcrypt.hash(password, 10);
+        const newUser = new User({ username: username.toLowerCase(), password: hashedPassword, fullName, email: email.toLowerCase(), role: role || 'user' });
+        await newUser.save();
+        res.status(201).json({ message: 'User registered' });
     } catch (error) {
-        console.error('Error seeding vehicle details:', error);
-        res.status(500).json({ message: 'Server error: Could not seed vehicle details.', error: error.message });
+        res.status(500).json({ message: 'Registration error' });
     }
 });
 
+app.get('/api/auth/users', authenticateToken, requireAdmin, async (req, res) => {
+    const users = await User.find().select('-password').sort({ createdAt: -1 });
+    res.json({ users });
+});
 
-// GET: Retrieve vehicle details from MongoDB for auto-fill
-app.get('/api/vehicle-details/:vehicleNumber', async (req, res) => {
+app.put('/api/auth/users/:id/status', authenticateToken, requireAdmin, async (req, res) => {
+    const { isActive } = req.body;
+    const user = await User.findByIdAndUpdate(req.params.id, { isActive }, { new: true }).select('-password');
+    res.json(user);
+});
+
+// --- Dashboard & Vehicle Helper Routes ---
+
+app.get('/api/inventory/stats', authenticateToken, async (req, res) => {
     try {
-        const vehicleNumber = req.params.vehicleNumber.toUpperCase();
-        const details = await VehicleDetail.findOne({ vehicleNumber: vehicleNumber });
-        if (details) {
-            res.status(200).json(details);
-        } else {
-            res.status(404).json({ message: 'Vehicle details not found.' });
-        }
-    }
-    catch (error) {
-        console.error('Error fetching vehicle details from DB:', error);
-        res.status(500).json({ message: 'Server error: Could not retrieve vehicle details.', error: error.message });
+        const totalDocuments = await Inventory.countDocuments();
+        const makeStats = await Inventory.aggregate([{ $group: { _id: "$make", count: { $sum: 1 } } }]);
+        const sevenDaysAgo = new Date();
+        sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+        const dailyStats = await Inventory.aggregate([
+            { $match: { uploadDate: { $gte: sevenDaysAgo } } },
+            { $group: { _id: { $dateToString: { format: "%Y-%m-%d", date: "$uploadDate" } }, count: { $sum: 1 } } },
+            { $sort: { "_id": 1 } }
+        ]);
+        res.json({ totalDocuments, makeStats, dailyStats });
+    } catch (error) {
+        res.status(500).json({ message: 'Error fetching stats' });
     }
 });
 
-
-// POST: Add a new inventory document
-app.post('/api/inventory', upload.single('document'), async (req, res) => {
+app.get('/api/vehicle-details/:vehicleNumber', authenticateToken, async (req, res) => {
     try {
-        const { vehicleNumber, make, model, manufacturingYear, assignedTo, authorizedBy, documentName, inventoryDate, documentNumber } = req.body;
+        const details = await VehicleDetail.findOne({ vehicleNumber: req.params.vehicleNumber.toUpperCase() });
+        if (details) res.json(details);
+        else res.status(404).json({ message: 'Vehicle not found' });
+    } catch (error) {
+        res.status(500).json({ message: 'Error fetching vehicle details' });
+    }
+});
 
-        if (!req.file) {
-            return res.status(400).json({ message: 'Document file is required.' });
-        }
-        // Validate documentNumber
-        const parsedDocumentNumber = parseInt(documentNumber);
-        if (isNaN(parsedDocumentNumber) || parsedDocumentNumber <= 0) {
-            return res.status(400).json({ message: 'Document Number must be a positive integer.' });
-        }
+// --- Inventory API Endpoints ---
 
+app.get('/api/inventory/last-document-number', authenticateToken, async (req, res) => {
+    const lastDoc = await Inventory.findOne().sort({ documentNumber: -1 });
+    res.json({ lastDocumentNumber: lastDoc ? lastDoc.documentNumber : 0 });
+});
+
+app.post('/api/inventory', authenticateToken, upload.single('document'), async (req, res) => {
+    try {
+        const data = req.body;
+
+        // Ensure data types are correct before saving
         const newRecord = new Inventory({
-            documentNumber: parsedDocumentNumber, // Use the manually provided sequential number
-            vehicleNumber: vehicleNumber, // Mongoose setter handles uppercase conversion
-            make: make.toLowerCase(),
-            model: model.toLowerCase(),
-            manufacturingYear: parseInt(manufacturingYear),
-            assignedTo: assignedTo.toLowerCase(),
-            authorizedBy: authorizedBy.toLowerCase(),
-            documentName: documentName,
+            documentNumber: parseInt(data.documentNumber),
+            vehicleNumber: data.vehicleNumber,
+            entryDate: data.entryDate,
+            inventoryDate: new Date(data.inventoryDate),
+            make: data.make.toLowerCase(),
+            model: data.model.toLowerCase(),
+            manufacturingYear: parseInt(data.manufacturingYear),
+            assignedTo: data.assignedTo.toLowerCase(),
+            takenOverBy: data.takenOverBy.toLowerCase(),
+            handedOverBy: data.handedOverBy.toLowerCase(), // Use the updated name here
+            authorizedBy: data.authorizedBy.toLowerCase(),
             documentPath: `/uploads/${req.file.filename}`,
-            inventoryDate: new Date(inventoryDate)
+            documentName: req.file.originalname
         });
 
-        const savedRecord = await newRecord.save();
-        res.status(201).json(savedRecord);
+        await newRecord.save();
+        res.status(201).json(newRecord);
     } catch (error) {
-        console.error('Error adding new inventory document:', error);
-        if (req.file) {
-            fs.unlink(req.file.path, (unlinkErr) => {
-                if (unlinkErr) console.error('Error deleting orphaned file:', unlinkErr);
-            });
-        }
-        // Check for duplicate vehicleNumber or documentId or documentNumber
-        if (error.code === 11000 && error.keyPattern) {
-            if (error.keyPattern.vehicleNumber) {
-                return res.status(409).json({ message: 'Vehicle Number already exists. Please use a unique number.' });
-            }
-            if (error.keyPattern.documentId) {
-                return res.status(409).json({ message: 'A document with this Document ID already exists (UUID clash). Please try again.' });
-            }
-            if (error.keyPattern.documentNumber) {
-                return res.status(409).json({ message: 'A document with this sequential Document Number already exists. Please use a unique number.' });
-            }
-        }
-        res.status(500).json({ message: 'Server error: Could not save document details.', error: error.message });
+        console.error("Database Save Error:", error);
+        if (req.file) fs.unlinkSync(req.file.path);
+        // Send the specific error back to the frontend
+        res.status(500).json({ message: error.message });
     }
 });
-
-// GET: Search and retrieve inventory documents
-app.get('/api/inventory', async (req, res) => {
+app.get('/api/inventory', authenticateToken, async (req, res) => {
     try {
-        const { vehicleNumber, make, model, assignedTo, authorizedBy, startDate, endDate, documentId, documentNumber } = req.query;
+        const { startDate, endDate, searchCriteria } = req.query;
         let query = {};
 
-        if (vehicleNumber) {
-            query.vehicleNumber = { $regex: vehicleNumber.toUpperCase(), $options: 'i' };
-        }
-        if (make) {
-            query.make = { $regex: make, $options: 'i' };
-        }
-        if (model) {
-            query.model = { $regex: model, $options: 'i' };
-        }
-        if (assignedTo) {
-            query.assignedTo = { $regex: assignedTo, $options: 'i' };
-        }
-        if (authorizedBy) {
-            query.authorizedBy = { $regex: authorizedBy, $options: 'i' };
-        }
-        if (startDate && endDate) {
-            query.uploadDate = {
-                $gte: new Date(startDate),
-                $lte: new Date(endDate)
-            };
-        }
-        if (documentId) {
-            query.documentId = { $regex: documentId, $options: 'i' };
-        }
-        if (documentNumber) { // Allow searching by sequential document number
-            query.documentNumber = parseInt(documentNumber);
-            if (isNaN(query.documentNumber)) {
-                return res.status(400).json({ message: 'Document Number must be a valid number.' });
-            }
+        if (searchCriteria) {
+            const criteria = JSON.parse(searchCriteria);
+            const andConditions = criteria
+                .filter(c => c.value)
+                .map(c => (c.field === 'documentNumber' ? { [c.field]: parseInt(c.value) } : { [c.field]: { $regex: c.value, $options: 'i' } }));
+            if (andConditions.length > 0) query.$and = andConditions;
         }
 
-        const inventory = await Inventory.find(query).sort({ uploadDate: -1 });
+        if (startDate || endDate) {
+            query.uploadDate = {};
+            if (startDate) query.uploadDate.$gte = new Date(startDate);
+            if (endDate) query.uploadDate.$lte = new Date(endDate);
+        }
 
-        res.json(inventory);
+        const items = await Inventory.find(query).sort({ uploadDate: -1 });
+        res.json(items);
     } catch (error) {
-        console.error('Error searching inventory documents:', error);
-        res.status(500).json({ message: 'Server error: Could not retrieve documents.', error: error.message });
+        res.status(500).json({ message: error.message });
     }
 });
 
-// GET: Serve the document file (for viewing)
 app.get('/api/documents/view/:filename', (req, res) => {
-    const filename = req.params.filename;
-    const filePath = path.join(UPLOADS_DIR, filename);
-
+    const filePath = path.join(UPLOADS_DIR, req.params.filename);
     if (fs.existsSync(filePath)) {
-        const ext = path.extname(filename).toLowerCase();
-        let contentType = 'application/octet-stream';
-        if (ext === '.pdf') {
-            contentType = 'application/pdf';
-        } else if (ext === '.jpg' || ext === '.jpeg') {
-            contentType = 'image/jpeg';
-        } else if (ext === '.png') {
-            contentType = 'image/png';
-        }
+        const ext = path.extname(req.params.filename).toLowerCase();
+        const contentType = ext === '.pdf' ? 'application/pdf' : 'image/jpeg';
         res.setHeader('Content-Type', contentType);
         res.sendFile(filePath);
     } else {
-        res.status(404).send('File not found.');
+        res.status(404).send('File not found');
     }
 });
 
-// PUT (Update) inventory item by ID
-app.put('/api/inventory/:id', upload.single('document'), async (req, res) => {
+app.delete('/api/inventory/:id', authenticateToken, async (req, res) => {
     try {
-        const { vehicleNumber, make, model, manufacturingYear, assignedTo, authorizedBy, documentName, inventoryDate, documentNumber } = req.body;
-
-        const updatedData = {
-            vehicleNumber: vehicleNumber ? vehicleNumber : undefined, // Mongoose setter handles uppercase
-            make: make ? make.toLowerCase() : undefined,
-            model: model ? model.toLowerCase() : undefined,
-            manufacturingYear: manufacturingYear ? parseInt(manufacturingYear) : undefined,
-            assignedTo: assignedTo ? assignedTo.toLowerCase() : undefined,
-            authorizedBy: authorizedBy ? authorizedBy.toLowerCase() : undefined,
-            documentName: documentName || undefined,
-            inventoryDate: inventoryDate ? new Date(inventoryDate) : undefined
-        };
-
-        // If documentNumber is provided, parse and update it
-        if (documentNumber !== undefined) {
-            const parsedDocumentNumber = parseInt(documentNumber);
-            if (isNaN(parsedDocumentNumber) || parsedDocumentNumber <= 0) {
-                return res.status(400).json({ message: 'Document Number must be a positive integer.' });
-            }
-            updatedData.documentNumber = parsedDocumentNumber;
+        const item = await Inventory.findByIdAndDelete(req.params.id);
+        if (item && item.documentPath) {
+            const fullPath = path.join(__dirname, item.documentPath);
+            if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
         }
-
-
-        Object.keys(updatedData).forEach(key => updatedData[key] === undefined && delete updatedData[key]);
-
-        if (req.file) {
-            const oldItem = await Inventory.findById(req.params.id);
-            if (oldItem && oldItem.documentPath) {
-                const oldFilePath = path.join(__dirname, oldItem.documentPath);
-                if (fs.existsSync(oldFilePath)) {
-                    fs.unlinkSync(oldFilePath);
-                }
-            }
-            updatedData.documentPath = `/uploads/${req.file.filename}`;
-            if (!documentName) {
-                updatedData.documentName = req.file.originalname;
-            }
-        }
-
-        const updatedItem = await Inventory.findByIdAndUpdate(
-            req.params.id,
-            updatedData,
-            { new: true, runValidators: true }
-        );
-
-        if (!updatedItem) {
-            return res.status(404).json({ message: 'Item not found' });
-        }
-        res.status(200).json(updatedItem);
+        res.json({ message: 'Deleted' });
     } catch (error) {
-        console.error('Error updating inventory item:', error);
-        if (req.file) {
-             fs.unlink(req.file.path, (unlinkErr) => {
-                if (unlinkErr) console.error('Error deleting orphaned file during update rollback:', unlinkErr);
-            });
-        }
-        if (error.code === 11000 && error.keyPattern) {
-            if (error.keyPattern.vehicleNumber) {
-                return res.status(409).json({ message: 'Vehicle Number already exists for another item.' });
-            }
-            if (error.keyPattern.documentId) {
-                return res.status(409).json({ message: 'A document with this Document ID already exists (UUID clash). Please try again.' });
-            }
-            if (error.keyPattern.documentNumber) {
-                return res.status(409).json({ message: 'A document with this sequential Document Number already exists. Please use a unique number.' });
-            }
-        }
-        res.status(500).json({ message: 'Server error: Could not update document details.', error: error.message });
+        res.status(500).json({ message: 'Delete error' });
     }
 });
 
-// DELETE inventory item by ID
-app.delete('/api/inventory/:id', async (req, res) => {
-    try {
-        const deletedItem = await Inventory.findByIdAndDelete(req.params.id);
-
-        if (!deletedItem) {
-            return res.status(404).json({ message: 'Item not found' });
-        }
-
-        if (deletedItem.documentPath) {
-            const filePath = path.join(__dirname, deletedItem.documentPath);
-            if (fs.existsSync(filePath)) {
-                fs.unlinkSync(filePath);
-            }
-        }
-        res.status(200).json({ message: 'Item deleted successfully' });
-    } catch (error) {
-        console.error('Error deleting inventory item:', error);
-        res.status(500).json({ message: 'Server error: Could not delete document.', error: error.message });
-    }
-});
-
-
-// --- Serve Frontend ---
+// --- Frontend Serving ---
 app.use(express.static(path.join(__dirname, '../frontend/build')));
-
-// All other GET requests not handled by the API will be redirected to the React app
 app.get('*', (req, res) => {
     res.sendFile(path.join(__dirname, '../frontend/build', 'index.html'));
 });
 
-
-// Start the server
-app.listen(PORT, () => {
-    console.log(`Backend server is running on http://localhost:${PORT}`);
-});
+app.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`));
